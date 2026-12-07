@@ -205,9 +205,7 @@ class GeoServerGazetteer:
             if len(same_name) == 1:
                 chosen = same_name[0]
             elif len(features) != 1:
-                logger.info(
-                    "Ambiguous cast_obce match for %s (%s)", key, len(features)
-                )
+                logger.info("Ambiguous cast_obce match for %s (%s)", key, len(features))
                 return None
         return locality_from_feature(chosen, fallback_key=key, level=level)
 

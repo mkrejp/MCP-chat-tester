@@ -7,8 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from mcp_chat.localities import Locality
 from mcp_chat.image_proxy import scrub_rag_image_urls
+from mcp_chat.localities import Locality
 from mcp_chat.mcp_client import ToolOutcome
 from mcp_chat.present import readable_text, readable_title
 
