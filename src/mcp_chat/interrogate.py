@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mcp_chat.localities import Locality
+from mcp_chat.image_proxy import scrub_rag_image_urls
 from mcp_chat.mcp_client import ToolOutcome
 from mcp_chat.present import readable_text, readable_title
 
@@ -157,7 +158,7 @@ def summarize_tool_text(text: str) -> str:
     """Prefer structured hits. Fall back to trimmed plain text."""
     hits = _parse_hits(text)
     if hits is None:
-        body = text.strip() or "The tool returned no text."
+        body = scrub_rag_image_urls(text.strip() or "The tool returned no text.")
         return body[:4000]
     if not hits:
         return "The tool returned no matching hits."
@@ -165,7 +166,7 @@ def summarize_tool_text(text: str) -> str:
     for hit in hits[:5]:
         raw = str(hit.get("content") or hit.get("text") or "")
         content = _plain(readable_text(raw))
-        content = content[:500]
+        content = scrub_rag_image_urls(content[:500])
         title = _plain(readable_title(hit))
         score = hit.get("score")
         score_bit = f" (score {score})" if isinstance(score, int | float) else ""
