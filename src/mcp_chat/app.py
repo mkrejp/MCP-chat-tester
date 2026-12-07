@@ -20,6 +20,11 @@ from mcp_chat.image_proxy import (
     scrub_rag_image_urls,
 )
 from mcp_chat.interrogate import collect_image_ids, plan_calls, render_reply
+from mcp_chat.localities import (
+    GeoServerGazetteer,
+    attach_localities,
+    primary_locality,
+)
 from mcp_chat.map_layers import map_catalog
 from mcp_chat.mcp_client import (
     HttpMcpClient,
@@ -60,6 +65,7 @@ def create_app(
     settings: Settings | None = None,
     mcp: McpGateway | None = None,
     forced_user: str | None = None,
+    locality_lookup: Any | None = None,
 ) -> FastAPI:
     """Build the FastAPI app. Tests pass a fake gateway and a forced user."""
     resolved = settings or load_settings()
@@ -67,6 +73,7 @@ def create_app(
     app = FastAPI(title="MCP chat tester", docs_url=None, redoc_url=None)
     app.state.settings = resolved
     app.state.mcp = gateway
+    app.state.locality_lookup = locality_lookup or GeoServerGazetteer().lookup
     install_auth(app, resolved, forced_user)
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
 
@@ -110,7 +117,8 @@ def create_app(
                 detail=snapshot.detail or "MCP server is not connected.",
             )
         names = {tool.name for tool in snapshot.tools}
-        planned = plan_calls(body.message, names)
+        place = primary_locality(body.message, app.state.locality_lookup)
+        planned = plan_calls(body.message, names, place=place)
         outcomes: list[ToolOutcome] = []
         calls: list[dict[str, Any]] = []
         for item in planned:
@@ -134,8 +142,15 @@ def create_app(
                     "preview": scrub_rag_image_urls(outcome.text[:1200]),
                 }
             )
-        places = [place.to_dict() for place in places_from_outcomes(outcomes)]
-        return {
+        places = [
+            item.to_dict()
+            for item in attach_localities(
+                places_from_outcomes(outcomes),
+                body.message,
+                app.state.locality_lookup,
+            )
+        ]
+        payload: dict[str, Any] = {
             "reply": render_reply(body.message, outcomes),
             "calls": calls,
             "places": places,
@@ -143,6 +158,9 @@ def create_app(
                 {"image_id": image_id} for image_id in collect_image_ids(outcomes)
             ],
         }
+        if place is not None:
+            payload["focus"] = place.to_focus_dict()
+        return payload
 
     @app.post("/api/translate")
     async def translate(body: TranslateRequest) -> dict[str, list[str]]:

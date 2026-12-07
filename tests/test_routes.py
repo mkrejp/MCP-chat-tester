@@ -117,7 +117,12 @@ def test_signed_in_chat_searches_and_hides_the_token() -> None:
     """A session can search. The token is absent from inspection and the reply."""
     gateway = FakeMcp()
     client = TestClient(
-        create_app(_settings(), mcp=gateway, forced_user="reader@example.com")
+        create_app(
+            _settings(),
+            mcp=gateway,
+            forced_user="reader@example.com",
+            locality_lookup=lambda _name: None,
+        )
     )
     inspection = client.get("/api/inspection")
     assert inspection.status_code == 200
@@ -132,8 +137,9 @@ def test_signed_in_chat_searches_and_hides_the_token() -> None:
     assert "ingest_text" not in {name for name, _args in gateway.calls}
     assert payload["images"] == [{"image_id": "page:doc-1:1"}]
     assert "secret-token" not in chat.text
+    assert payload["places"][0]["url"] == ""
+    assert payload["places"][0]["image_id"] == "page:doc-1:1"
     assert "rag.example/images/" not in chat.text
-    assert "/api/images?image_id=" in chat.text
     image = client.get("/api/images", params={"image_id": "page:doc-1:1"})
     assert image.status_code == 200
     assert image.headers["content-type"].startswith("image/png")
@@ -167,7 +173,12 @@ def test_oversized_image_is_fetched_with_bearer(
 
     monkeypatch.setattr("mcp_chat.image_proxy.httpx.AsyncClient", fake_async_client)
     client = TestClient(
-        create_app(_settings(), mcp=gateway, forced_user="reader@example.com")
+        create_app(
+            _settings(),
+            mcp=gateway,
+            forced_user="reader@example.com",
+            locality_lookup=lambda _name: None,
+        )
     )
     image = client.get("/api/images", params={"image_id": "page:doc-1:1"})
     assert image.status_code == 200

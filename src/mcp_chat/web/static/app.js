@@ -13,102 +13,15 @@ const prompts = document.querySelector("#prompts");
 const mapNote = document.querySelector("#map-note");
 const lightbox = document.querySelector("#lightbox");
 const lightboxImage = document.querySelector("#lightbox-image");
-const langSelect = document.querySelector("#lang");
 
 const markers = new Map();
 let map;
 let answerLayer;
-let baseLayer;
-let overlayLayers = {};
-let layersControl = null;
 let activeId = "";
-let rawInspection = null;
-let rawChat = null;
-let rawMapCatalog = null;
-let showLead = true;
-let translateNotice = "";
-let renderToken = 0;
-
-function t(key, vars) {
-  return window.McpI18n.t(key, vars);
-}
-
-function imageUrl(imageId) {
-  return `/api/images?image_id=${encodeURIComponent(imageId)}`;
-}
-
-function openLightbox(src, alt) {
-  lightboxImage.src = src;
-  lightboxImage.alt = alt;
-  if (!lightbox.open) lightbox.showModal();
-}
-
-async function translateTexts(texts) {
-  const lang = window.McpI18n.getLanguage();
-  const cleaned = texts.map((item) => (item == null ? "" : String(item)));
-  const unique = [];
-  const seen = new Map();
-  for (const text of cleaned) {
-    if (!text || seen.has(text)) continue;
-    seen.set(text, unique.length);
-    unique.push(text);
-  }
-  if (!unique.length) {
-    return cleaned;
-  }
-  const response = await fetch("/api/translate", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ target: lang, texts: unique }),
-  });
-  if (response.status === 401) {
-    window.location.assign("/auth/login");
-    throw new Error("unauthorized");
-  }
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const err = new Error(body.detail || "translate failed");
-    err.status = response.status;
-    throw err;
-  }
-  const translations = body.translations || [];
-  const mapped = new Map();
-  unique.forEach((text, index) => {
-    mapped.set(text, translations[index] ?? text);
-  });
-  return cleaned.map((text) => (text ? mapped.get(text) || text : text));
-}
-
-async function translateFields(items, fields) {
-  const bag = [];
-  const slots = [];
-  for (const item of items) {
-    for (const field of fields) {
-      const value = item[field];
-      if (typeof value === "string" && value.trim()) {
-        slots.push({ item, field, index: bag.length });
-        bag.push(value);
-      }
-    }
-  }
-  if (!bag.length) return items;
-  try {
-    const translated = await translateTexts(bag);
-    translateNotice = "";
-    for (const slot of slots) {
-      slot.item[slot.field] = translated[slot.index];
-    }
-  } catch {
-    translateNotice = t("reading.translate_failed");
-  }
-  return items;
-}
-
-function statusLabel(status) {
-  const key = `status.${status}`;
-  const label = t(key);
-  return label === key ? status.replaceAll("_", " ") : label;
-}
+let searchToken = 0;
+let pendingPlaces = [];
+let pendingFocus = null;
+let hasSearch = false;
 
 function list(target, items, empty) {
   target.replaceChildren();
@@ -132,6 +45,89 @@ function list(target, items, empty) {
   }
 }
 
+function imageUrl(imageId) {
+  return `/api/images?image_id=${encodeURIComponent(imageId)}`;
+}
+
+function badge(id) {
+  return String(id).padStart(2, "0");
+}
+
+function openLightbox(src, alt) {
+  lightboxImage.src = src;
+  lightboxImage.alt = alt;
+  if (!lightbox.open) lightbox.showModal();
+}
+
+function appendInline(parent, text) {
+  const pattern = /(\*\*[^*]+\*\*|https?:\/\/[^\s<>"']+)/g;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > cursor) parent.append(text.slice(cursor, start));
+    const token = match[0];
+    if (token.startsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      parent.append(strong);
+    } else {
+      const link = document.createElement("a");
+      const href = token.replace(/[.,;)]+$/, "");
+      link.href = href;
+      link.textContent = href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      parent.append(link);
+      if (href.length < token.length) parent.append(token.slice(href.length));
+    }
+    cursor = start + token.length;
+  }
+  if (cursor < text.length) parent.append(text.slice(cursor));
+}
+
+function setReading(text) {
+  reading.replaceChildren();
+  const blocks = String(text || "").split(/\n{2,}/);
+  let list = null;
+  const flush = () => {
+    if (list) {
+      reading.append(list);
+      list = null;
+    }
+  };
+  for (const block of blocks.length ? blocks : [""]) {
+    const lines = block.split("\n");
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("### ")) {
+        flush();
+        const heading = document.createElement("h3");
+        appendInline(heading, trimmed.slice(4));
+        reading.append(heading);
+        continue;
+      }
+      if (trimmed.startsWith("- ")) {
+        if (!list) list = document.createElement("ul");
+        const item = document.createElement("li");
+        appendInline(item, trimmed.slice(2));
+        list.append(item);
+        continue;
+      }
+      flush();
+      const paragraph = document.createElement("p");
+      appendInline(paragraph, trimmed);
+      reading.append(paragraph);
+    }
+  }
+  flush();
+  if (!reading.childElementCount) {
+    const paragraph = document.createElement("p");
+    paragraph.textContent = "The archive returned no reading for this question.";
+    reading.append(paragraph);
+  }
+}
+
 async function loadMe() {
   const response = await fetch("/api/me");
   if (response.status === 401) {
@@ -143,79 +139,37 @@ async function loadMe() {
 }
 
 async function loadInspection() {
-  conn.textContent = t("conn.checking");
+  conn.textContent = "Checking connection…";
   conn.className = "status";
   const response = await fetch("/api/inspection");
   if (response.status === 401) {
     window.location.assign("/auth/login");
     return;
   }
-  rawInspection = await response.json();
-  await renderInspection();
-}
-
-async function renderInspection() {
-  if (!rawInspection) return;
-  const snapshot = structuredClone(rawInspection);
-  conn.textContent = statusLabel(snapshot.status || "");
-  conn.className = "status";
-  if (snapshot.status) conn.classList.add(snapshot.status);
-  server.textContent = snapshot.server_url || "";
-  const toolItems = (snapshot.tools || []).map((item) => ({ ...item }));
-  const resourceItems = (snapshot.resources || []).map((item) => ({ ...item }));
-  const promptItems = (snapshot.prompts || []).map((item) => ({ ...item }));
-  await translateFields(toolItems, ["description"]);
-  await translateFields(resourceItems, ["description"]);
-  await translateFields(promptItems, ["description"]);
-  list(tools, toolItems, t("sidebar.no_tools"));
-  list(resources, resourceItems, t("sidebar.no_resources"));
-  list(prompts, promptItems, t("sidebar.no_prompts"));
-}
-
-function layerTitle(id, fallback) {
-  const key = `map.layer.${id}`;
-  const label = t(key);
-  return label === key ? fallback || id : label;
-}
-
-function rebuildLayersControl(catalog) {
-  if (!map || !catalog) return;
-  if (layersControl) {
-    map.removeControl(layersControl);
-    layersControl = null;
-  }
-  const bases = {};
-  bases[layerTitle("base", catalog.base?.title)] = baseLayer;
-  const overlays = {};
-  overlays[layerTitle("answer", catalog.answer_layer?.title)] = answerLayer;
-  for (const layer of catalog.layers || []) {
-    const tile = overlayLayers[layer.id];
-    if (tile) overlays[layerTitle(layer.id, layer.title)] = tile;
-  }
-  layersControl = L.control.layers(bases, overlays, { collapsed: false }).addTo(map);
+  const body = await response.json();
+  conn.textContent = body.status.replaceAll("_", " ");
+  conn.classList.add(body.status);
+  server.textContent = body.server_url || "";
+  list(tools, body.tools || [], "No tools");
+  list(resources, body.resources || [], "No resources");
+  list(prompts, body.prompts || [], "No prompts");
 }
 
 function setupMap(catalog) {
   if (typeof L === "undefined") {
-    mapNote.textContent = t("map.lib_missing");
-    return;
-  }
-  if (map) {
-    rebuildLayersControl(catalog);
-    if (!rawChat?.places?.length) {
-      mapNote.textContent = t("map.note_ready");
-    }
+    mapNote.textContent = "Map library did not load.";
     return;
   }
   map = L.map("map", { scrollWheelZoom: true }).setView([49.8, 15.5], 7);
-  baseLayer = L.tileLayer(catalog.base.url, {
+  const base = L.tileLayer(catalog.base.url, {
     attribution: catalog.base.attribution,
     maxZoom: 19,
   });
-  baseLayer.addTo(map);
+  base.addTo(map);
+  const overlays = {};
   answerLayer = L.layerGroup();
+  overlays[catalog.answer_layer.title] = answerLayer;
   answerLayer.addTo(map);
-  overlayLayers = {};
   for (const layer of catalog.layers || []) {
     const tiles = L.tileLayer.wms(catalog.wms_url, {
       layers: layer.wms_name,
@@ -224,42 +178,61 @@ function setupMap(catalog) {
       version: catalog.wms_version || "1.1.1",
       opacity: layer.id === "locality_links" ? 0.9 : 0.55,
     });
-    overlayLayers[layer.id] = tiles;
+    overlays[layer.title] = tiles;
     if (layer.default_on) tiles.addTo(map);
   }
-  rebuildLayersControl(catalog);
-  mapNote.textContent = t("map.note_ready");
+  L.control.layers({ [catalog.base.title]: base }, overlays, {
+    collapsed: false,
+  }).addTo(map);
+  mapNote.textContent =
+    "Numbered pins are this search. Stored localities stay in the map key until you turn them on.";
 }
 
 async function loadMap() {
   const response = await fetch("/api/map/layers");
   if (!response.ok) return;
-  rawMapCatalog = await response.json();
-  setupMap(rawMapCatalog);
+  setupMap(await response.json());
+  if (hasSearch) renderMarkers(pendingPlaces, pendingFocus);
+}
+
+function paintActive() {
+  document.querySelectorAll(".card").forEach((card) => {
+    card.classList.toggle("active", card.dataset.id === activeId);
+  });
+  document.querySelectorAll(".atlas-pin").forEach((pin) => {
+    pin.classList.toggle("is-active", pin.dataset.id === activeId);
+  });
 }
 
 function selectPlace(id) {
   activeId = id;
-  document.querySelectorAll(".card").forEach((card) => {
-    card.classList.toggle("active", card.dataset.id === id);
-  });
+  paintActive();
   const marker = markers.get(id);
   if (marker && map) {
     const point = marker.getLatLng();
     map.setView(point, Math.max(map.getZoom(), 13));
-    marker.openPopup();
+    marker.openTooltip();
   }
-  const card = document.querySelector(`.card[data-id="${id}"]`);
+  const card = document.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
   if (card) card.scrollIntoView({ block: "nearest" });
 }
 
 function renderFacts(places) {
   facts.replaceChildren();
-  if (!places.length) return;
+  if (!places.length) {
+    const empty = document.createElement("p");
+    empty.className = "meta";
+    empty.textContent = "This search has no notes yet.";
+    facts.append(empty);
+    return;
+  }
   for (const place of places) {
     const card = document.createElement("article");
     card.className = "card";
     card.dataset.id = place.id;
+    const num = document.createElement("span");
+    num.className = "num";
+    num.textContent = badge(place.id);
     if (place.image_id) {
       const img = document.createElement("img");
       img.alt = place.title;
@@ -268,81 +241,145 @@ function renderFacts(places) {
         event.stopPropagation();
         openLightbox(img.src, place.title);
       });
-      card.append(img);
+      card.append(num, img);
     } else {
       const empty = document.createElement("div");
       empty.className = "placeholder";
-      empty.textContent = t("card.no_picture");
-      card.append(empty);
+      empty.textContent = "No picture";
+      card.append(num, empty);
     }
     const copy = document.createElement("div");
     const title = document.createElement("h3");
-    title.textContent = place.title || t("card.fact");
+    title.textContent = place.title || "Finding";
     const meta = document.createElement("p");
     meta.className = "meta";
     const bits = [place.kind, place.geo_source].filter(Boolean);
     if (place.lat != null && place.lon != null) {
       bits.push(`${Number(place.lat).toFixed(5)}, ${Number(place.lon).toFixed(5)}`);
     } else {
-      bits.push(t("card.no_gps"));
+      bits.push("no GPS on this note");
     }
     meta.textContent = bits.join(" · ");
-    const excerpt = document.createElement("p");
+    const excerpt = document.createElement("div");
     excerpt.className = "excerpt";
-    excerpt.textContent = place.text || "";
+    appendInline(excerpt, place.text || "");
     copy.append(title, meta, excerpt);
+    if (place.url) {
+      const source = document.createElement("a");
+      source.className = "source-link";
+      source.href = place.url;
+      source.target = "_blank";
+      source.rel = "noopener noreferrer";
+      source.textContent = "Open source";
+      source.addEventListener("click", (event) => event.stopPropagation());
+      copy.append(source);
+    }
     card.append(copy);
     card.addEventListener("click", () => selectPlace(place.id));
     facts.append(card);
   }
+  paintActive();
 }
 
-function renderMarkers(places) {
-  if (!map || !answerLayer) return;
-  answerLayer.clearLayers();
+function clearAnswerPoints() {
+  if (answerLayer) {
+    answerLayer.clearLayers();
+    if (map && !map.hasLayer(answerLayer)) answerLayer.addTo(map);
+  }
   markers.clear();
-  const points = [];
+  if (map) map.closePopup();
+}
+
+function markerTip(place) {
+  const tip = document.createElement("div");
+  const strong = document.createElement("strong");
+  strong.textContent = `${badge(place.id)}  ${place.title || "Finding"}`;
+  const blurb = document.createElement("p");
+  blurb.textContent = (place.text || "").replace(/\s+/g, " ").slice(0, 220);
+  tip.append(strong, blurb);
+  if (place.lat != null && place.lon != null) {
+    const where = document.createElement("p");
+    where.textContent = `${Number(place.lat).toFixed(5)}, ${Number(place.lon).toFixed(5)}`;
+    tip.append(where);
+  }
+  return tip;
+}
+
+function spreadPositions(places) {
+  const groups = new Map();
   for (const place of places) {
     if (place.lat == null || place.lon == null) continue;
-    const color = place.geo_source === "refined" ? "#0f6e6a" : "#8c3a2f";
-    const marker = L.circleMarker([place.lat, place.lon], {
-      radius: 8,
-      color,
-      weight: 2,
-      fillColor: color,
-      fillOpacity: 0.85,
+    const key = `${Number(place.lat).toFixed(3)},${Number(place.lon).toFixed(3)}`;
+    const group = groups.get(key) || [];
+    group.push(place);
+    groups.set(key, group);
+  }
+  const positioned = [];
+  for (const group of groups.values()) {
+    group.forEach((place, index) => {
+      if (group.length === 1) {
+        positioned.push({ place, lat: Number(place.lat), lon: Number(place.lon) });
+        return;
+      }
+      const angle = (2 * Math.PI * index) / group.length;
+      const radius = 0.012;
+      positioned.push({
+        place,
+        lat: Number(place.lat) + radius * Math.cos(angle),
+        lon: Number(place.lon) + radius * Math.sin(angle),
+      });
     });
-    const popup = document.createElement("div");
-    const strong = document.createElement("strong");
-    strong.textContent = place.title || t("card.fact");
-    popup.append(strong);
-    if (place.image_id) {
-      const img = document.createElement("img");
-      img.alt = "";
-      img.src = imageUrl(place.image_id);
-      popup.append(img);
-    }
-    const blurb = document.createElement("p");
-    blurb.textContent = (place.text || "").slice(0, 220);
-    popup.append(blurb);
-    marker.bindPopup(popup);
+  }
+  return positioned;
+}
+
+function renderMarkers(places, focus) {
+  pendingPlaces = places;
+  pendingFocus = focus || null;
+  if (!map || !answerLayer) return;
+  clearAnswerPoints();
+  map.invalidateSize();
+  const points = [];
+  for (const item of spreadPositions(places)) {
+    const place = item.place;
+    const icon = L.divIcon({
+      className: "leaflet-div-icon atlas-pin",
+      html: `<span>${badge(place.id)}</span>`,
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
+    });
+    const marker = L.marker([item.lat, item.lon], {
+      icon,
+      zIndexOffset: 600,
+      title: `${badge(place.id)} ${place.title || "Finding"}`,
+    });
+    marker.bindTooltip(markerTip(place), {
+      direction: "top",
+      offset: [0, -14],
+      opacity: 1,
+      className: "pin-tip",
+    });
+    marker.on("add", () => {
+      const element = marker.getElement();
+      if (!element) return;
+      element.dataset.id = place.id;
+      element.classList.toggle("is-active", activeId === place.id);
+    });
     marker.on("click", () => selectPlace(place.id));
     marker.addTo(answerLayer);
     markers.set(place.id, marker);
-    points.push([place.lat, place.lon]);
+    points.push([item.lat, item.lon]);
   }
-  if (points.length === 1) {
+  if (focus && focus.lat != null && focus.lon != null) {
+    map.setView([focus.lat, focus.lon], 13);
+  } else if (points.length === 1) {
     map.setView(points[0], 14);
   } else if (points.length > 1) {
-    map.fitBounds(points, { padding: [28, 28], maxZoom: 14 });
+    map.fitBounds(points, { padding: [36, 36], maxZoom: 14 });
   }
-  if (points.length === 1) {
-    mapNote.textContent = t("map.note_gps", { count: points.length });
-  } else if (points.length > 1) {
-    mapNote.textContent = t("map.note_gps_plural", { count: points.length });
-  } else {
-    mapNote.textContent = t("map.note_no_gps");
-  }
+  mapNote.textContent = points.length
+    ? `${points.length} numbered place${points.length === 1 ? "" : "s"} for this search. The number matches the note.`
+    : "This search has no GPS, so the previous pins were cleared.";
 }
 
 function renderCalls(items) {
@@ -351,8 +388,7 @@ function renderCalls(items) {
   for (const call of items || []) {
     const block = document.createElement("p");
     const title = document.createElement("strong");
-    const state = call.ok ? t("calls.ok") : t("calls.error");
-    title.textContent = `${state} · ${call.tool}`;
+    title.textContent = `${call.ok ? "ok" : "error"} · ${call.tool}`;
     const args = document.createElement("pre");
     args.textContent = JSON.stringify(call.arguments, null, 2);
     block.append(title, args);
@@ -360,118 +396,43 @@ function renderCalls(items) {
   }
 }
 
-async function renderChat() {
-  const token = ++renderToken;
-  if (!rawChat) {
-    if (showLead) {
-      reading.textContent = t("reading.lead");
-    }
-    facts.replaceChildren();
-    renderCalls([]);
-    return;
-  }
-  showLead = false;
-  const payload = structuredClone(rawChat);
-  reading.textContent = t("reading.translating");
-  facts.replaceChildren();
-  const places = (payload.places || []).map((place) => ({ ...place }));
-  let reply = payload.reply || "";
-  let detail = payload.detail || "";
-  try {
-    const texts = [];
-    if (reply) texts.push(reply);
-    if (detail) texts.push(detail);
-    for (const place of places) {
-      if (place.title) texts.push(place.title);
-      if (place.text) texts.push(place.text);
-    }
-    const translated = await translateTexts(texts);
-    translateNotice = "";
-    let cursor = 0;
-    if (reply) {
-      reply = translated[cursor++];
-    }
-    if (detail) {
-      detail = translated[cursor++];
-    }
-    for (const place of places) {
-      if (place.title) place.title = translated[cursor++];
-      if (place.text) place.text = translated[cursor++];
-    }
-  } catch {
-    translateNotice = t("reading.translate_failed");
-  }
-  if (token !== renderToken) return;
-  if (payload.error) {
-    reading.textContent = detail || t("reading.send_failed");
-  } else {
-    reading.textContent = reply || "";
-  }
-  if (translateNotice) {
-    reading.textContent = `${reading.textContent}\n\n${translateNotice}`.trim();
-  }
-  renderCalls(payload.calls);
-  renderFacts(places);
-  renderMarkers(places);
-}
-
-async function applyLanguage(lang) {
-  await window.McpI18n.setLanguage(lang);
-  if (!rawInspection) {
-    conn.textContent = t("conn.checking");
-  }
-  if (rawMapCatalog) setupMap(rawMapCatalog);
-  await renderInspection();
-  await renderChat();
-}
-
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = message.value.trim();
   if (!text) return;
+  const token = ++searchToken;
+  hasSearch = true;
   message.value = "";
-  showLead = false;
-  rawChat = null;
-  reading.textContent = t("reading.searching");
+  activeId = "";
+  setReading("Looking through the archive…");
   facts.replaceChildren();
-  renderCalls([]);
+  clearAnswerPoints();
+  pendingPlaces = [];
+  pendingFocus = null;
+  mapNote.textContent = "Replacing the numbered pins for this search…";
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ message: text }),
   });
+  if (token !== searchToken) return;
   const body = await response.json().catch(() => ({}));
+  if (token !== searchToken) return;
   if (!response.ok) {
-    rawChat = {
-      error: true,
-      detail: typeof body.detail === "string" ? body.detail : "",
-      reply: "",
-      places: [],
-      calls: [],
-    };
-    await renderChat();
+    setReading(body.detail || "The question could not be sent.");
+    mapNote.textContent = "The search did not finish, so the previous pins stay cleared.";
     return;
   }
-  rawChat = body;
-  await renderChat();
+  setReading(body.reply || "");
+  renderCalls(body.calls);
+  renderFacts(body.places || []);
+  renderMarkers(body.places || [], body.focus || null);
 });
 
 document.querySelector("#refresh").addEventListener("click", () => {
   loadInspection();
 });
 
-langSelect.addEventListener("change", () => {
-  applyLanguage(langSelect.value);
-});
-
-async function boot() {
-  await window.McpI18n.initI18n();
-  langSelect.value = window.McpI18n.getLanguage();
-  conn.textContent = t("conn.checking");
-  reading.textContent = t("reading.lead");
-  await loadMe();
-  await loadInspection();
-  await loadMap();
-}
-
-boot();
+loadMe();
+loadInspection();
+loadMap();

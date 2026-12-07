@@ -42,6 +42,29 @@ def test_json_hit_keeps_coordinates_text_and_image(
     assert place["doc_id"] == "doc-9"
 
 
+def test_reading_copy_drops_document_ids_and_keeps_links() -> None:
+    """Encoded document ids leave the note. A web address stays readable."""
+    doc_id = "6210cafc-b01e-49ce-bbcf-4faed684d330"
+    text = (
+        '[{"doc_id":"' + doc_id + '",'
+        '"parent_document":"Vila Hradecinska.pdf",'
+        '"content":"Secese na namesti. See https://example.com/vila '
+        "and page:" + doc_id + ":3 doc_id=" + doc_id + ' lat=50.07 lon=14.45",'
+        '"url":"https://example.com/images/' + doc_id + '/abcdabcdabcdabcd",'
+        '"lat":50.07,"lon":14.45,"geo_source":"refined"}]'
+    )
+    outcome = ToolOutcome(name="search_domain_knowledge", arguments={}, text=text)
+    place = places_from_outcomes([outcome])[0].to_dict()
+    assert place["title"] == "Vila Hradecinska.pdf"
+    assert doc_id not in place["text"]
+    assert "page:" not in place["text"]
+    assert "https://example.com/vila" in place["text"]
+    # Auth-gated /images/... links are not browser "Open source" targets.
+    assert place["url"] == ""
+    assert place["image_id"] == "abcdabcdabcdabcd"
+    assert place["lat"] == 50.07
+
+
 def test_text_coordinates_and_rejected_ranges() -> None:
     """Labeled coordinates are read. Values outside the globe are dropped."""
     labeled = ToolOutcome(
@@ -62,19 +85,30 @@ def test_text_coordinates_and_rejected_ranges() -> None:
     assert places[1].text == "bad"
 
 
-def test_hit_url_is_not_kept_as_browser_image_id() -> None:
-    """Auth-gated RAG URLs must not become img src values."""
-    text = (
-        '[{"doc_id":"doc-9","content":"see '
-        'https://rag.example/images/doc-9/page:doc-9:3",'
-        '"page_image_id":"https://rag.example/images/doc-9/page:doc-9:3"}]'
+def test_nested_refined_and_geom_coordinates() -> None:
+    """A null top-level lat still uses geo_refined, then a GeoJSON point."""
+    refined = ToolOutcome(
+        name="search_domain_knowledge",
+        arguments={},
+        text=(
+            '[{"content":"Krouna chapel","lat":null,"lon":null,'
+            '"geo_refined":{"lat":49.77,"lon":16.03}}]'
+        ),
     )
-    places = places_from_outcomes(
-        [ToolOutcome(name="search_domain_knowledge", arguments={}, text=text)]
+    geom = ToolOutcome(
+        name="search_domain_knowledge",
+        arguments={},
+        text=(
+            '[{"content":"point","geom":{"type":"Point","coordinates":[16.1,49.8]}}]'
+        ),
     )
-    assert places[0].image_id == ""
-    assert "rag.example/images/" not in places[0].text
-    assert "/api/images?image_id=" in places[0].text
+    places = places_from_outcomes([refined, geom])
+    assert places[0].lat == 49.77
+    assert places[0].lon == 16.03
+    assert places[0].geo_source == "refined"
+    assert places[1].lat == 49.8
+    assert places[1].lon == 16.1
+    assert places[1].geo_source == "geom"
 
 
 def test_map_catalog_lists_geoserver_context_without_secrets() -> None:
@@ -89,4 +123,7 @@ def test_map_catalog_lists_geoserver_context_without_secrets() -> None:
     ]
     assert catalog["wms_url"].startswith("https://geoserver-production-4d0d")
     assert "token" not in str(catalog).lower()
-    assert any(layer["default_on"] for layer in catalog["layers"])
+    stored = next(
+        layer for layer in catalog["layers"] if layer["id"] == "locality_links"
+    )
+    assert stored["default_on"] is False

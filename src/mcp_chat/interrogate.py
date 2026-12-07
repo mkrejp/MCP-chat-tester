@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from mcp_chat.image_proxy import scrub_rag_image_urls
+from mcp_chat.localities import Locality
 from mcp_chat.mcp_client import ToolOutcome
+from mcp_chat.present import readable_text, readable_title
 
 READ_ONLY_TOOLS = frozenset(
     {
@@ -65,11 +67,17 @@ class PlannedCall:
     arguments: dict[str, Any]
 
 
-def plan_calls(message: str, available: set[str]) -> list[PlannedCall]:
+def plan_calls(
+    message: str,
+    available: set[str],
+    *,
+    place: Locality | None = None,
+) -> list[PlannedCall]:
     """Pick read-only RAG tools for ``message``.
 
-    Write tools such as ``ingest_text`` are never selected, even when the
-    server advertises them.
+    When ``place`` is set, knowledge search uses a higher limit, an optional
+    ``obec_id`` filter is added, and ``list_links`` is requested. Write tools
+    such as ``ingest_text`` are never selected.
     """
     text = " ".join(message.split())
     lowered = text.lower()
@@ -83,12 +91,33 @@ def plan_calls(message: str, available: set[str]) -> list[PlannedCall]:
                 "search_domain_knowledge",
                 {
                     "query": text,
-                    "limit": 5,
+                    "limit": 12 if place is not None else 5,
                     "format": "json",
                     "include_figures": True,
                 },
             )
         )
+        if place is not None and place.obec_id:
+            filtered: dict[str, Any] = {
+                "query": text,
+                "limit": 12,
+                "format": "json",
+                "include_figures": True,
+                "obec_id": place.obec_id,
+            }
+            if place.cast_obce_kod:
+                filtered["cast_obce"] = place.cast_obce_kod
+            calls.append(PlannedCall("search_domain_knowledge", filtered))
+    if place is not None and place.obec_id and "list_links" in allowed:
+        link_args: dict[str, Any] = {
+            "obec_id": place.obec_id,
+            "limit": 50,
+            "offset": 0,
+        }
+        if place.cast_obce_kod:
+            link_args["cast_obce"] = place.cast_obce_kod
+            link_args["locality_level"] = "cast_obce"
+        calls.append(PlannedCall("list_links", link_args))
     if (
         any(word in lowered for word in _VISUAL_WORDS)
         and "search_images" in allowed
@@ -135,11 +164,10 @@ def summarize_tool_text(text: str) -> str:
         return "The tool returned no matching hits."
     lines: list[str] = []
     for hit in hits[:5]:
-        content = _plain(str(hit.get("content") or hit.get("text") or "")).strip()
+        raw = str(hit.get("content") or hit.get("text") or "")
+        content = _plain(readable_text(raw))
         content = scrub_rag_image_urls(content[:500])
-        title = _plain(
-            str(hit.get("title") or hit.get("doc_id") or hit.get("source") or "hit")
-        )
+        title = _plain(readable_title(hit))
         score = hit.get("score")
         score_bit = f" (score {score})" if isinstance(score, int | float) else ""
         page = hit.get("page") or hit.get("page_number")

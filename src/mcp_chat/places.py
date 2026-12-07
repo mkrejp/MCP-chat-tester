@@ -7,8 +7,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from mcp_chat.image_proxy import scrub_rag_image_urls
+from mcp_chat.image_proxy import image_id_from_rag_url
 from mcp_chat.mcp_client import ToolOutcome
+from mcp_chat.present import public_url, readable_text, readable_title
 
 _LAT_LON = re.compile(
     r"lat=([+-]?\d+(?:\.\d+)?)\s+lon=([+-]?\d+(?:\.\d+)?)",
@@ -34,6 +35,7 @@ class Place:
     image_id: str
     doc_id: str
     kind: str
+    url: str
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the card for the chat response."""
@@ -47,6 +49,7 @@ class Place:
             "image_id": self.image_id,
             "doc_id": self.doc_id,
             "kind": self.kind,
+            "url": self.url,
         }
 
 
@@ -78,7 +81,7 @@ def _places_in_text(text: str) -> list[Place]:
     hits = _parse_hits(text)
     if hits is not None:
         return [_place_from_hit(hit) for hit in hits if _has_body(hit)]
-    stripped = scrub_rag_image_urls(text.strip())
+    stripped = text.strip()
     if not stripped:
         return []
     lat, lon, source = _coords_from_text(stripped)
@@ -86,55 +89,90 @@ def _places_in_text(text: str) -> list[Place]:
         Place(
             id="",
             title=_title_from_text(stripped),
-            text=stripped[:700],
+            text=readable_text(stripped)[:700],
             lat=lat,
             lon=lon,
             geo_source=source,
             image_id=_first_image_id(stripped),
             doc_id="",
             kind="passage",
+            url="",
         )
     ]
 
 
 def _place_from_hit(hit: dict[str, Any]) -> Place:
     """Read one JSON search hit, preferring structured lat/lon."""
-    content = scrub_rag_image_urls(
-        str(hit.get("content") or hit.get("text") or "").strip()
-    )
-    lat = _as_float(hit.get("lat"))
-    lon = _as_float(hit.get("lon"))
-    source = str(hit.get("geo_source") or "")
+    content = str(hit.get("content") or hit.get("text") or "").strip()
+    lat, lon, source = _coords_from_hit(hit)
     if not _valid(lat, lon):
         lat, lon, source = _coords_from_text(content)
-    elif not source:
-        source = "original"
-    image_id = str(hit.get("page_image_id") or hit.get("image_id") or "").strip()
-    # Never treat auth-gated RAG HTTP URLs as image ids for the browser.
-    if image_id.startswith("http://") or image_id.startswith("https://"):
-        image_id = ""
-    if image_id.startswith("/images/"):
-        image_id = image_id.rstrip("/").rsplit("/", 1)[-1]
-    title = str(
-        hit.get("title")
-        or hit.get("caption")
-        or hit.get("parent_document")
-        or hit.get("filename")
-        or hit.get("doc_id")
-        or "Hit"
-    ).strip()
+    image_id, url = _browser_image_fields(hit)
     kind = str(hit.get("source_type") or hit.get("kind") or "hit")
     return Place(
         id="",
-        title=title,
-        text=content[:700],
+        title=readable_title(hit),
+        text=readable_text(content)[:700],
         lat=lat,
         lon=lon,
         geo_source=source if lat is not None else "",
         image_id=image_id,
         doc_id=str(hit.get("doc_id") or ""),
         kind=kind,
+        url=url,
     )
+
+
+def _browser_image_fields(hit: dict[str, Any]) -> tuple[str, str]:
+    """Return a proxyable image id and a non-auth browser URL."""
+    image_id = str(hit.get("page_image_id") or hit.get("image_id") or "").strip()
+    raw_url = str(hit.get("url") or hit.get("source_url") or "").strip()
+    from_url = image_id_from_rag_url(raw_url) or image_id_from_rag_url(image_id)
+    if from_url and (
+        not image_id
+        or image_id.startswith("http://")
+        or image_id.startswith("https://")
+        or image_id.startswith("/images/")
+    ):
+        image_id = from_url
+    if image_id.startswith("http://") or image_id.startswith("https://"):
+        image_id = image_id_from_rag_url(image_id) or ""
+    if image_id.startswith("/images/"):
+        image_id = image_id.rstrip("/").rsplit("/", 1)[-1]
+    # Auth-gated RAG image URLs are never "Open source" hrefs.
+    return image_id, public_url(raw_url)
+
+
+def _coords_from_hit(
+    hit: dict[str, Any],
+) -> tuple[float | None, float | None, str]:
+    """Read top-level coordinates, then refined, original, or a GeoJSON point."""
+    lat = _as_float(hit.get("lat"))
+    if lat is None:
+        lat = _as_float(hit.get("latitude"))
+    lon = _as_float(hit.get("lon"))
+    if lon is None:
+        lon = _as_float(hit.get("longitude"))
+    source = str(hit.get("geo_source") or "")
+    if _valid(lat, lon):
+        return lat, lon, source or "original"
+    for key, label in (("geo_refined", "refined"), ("geo_original", "original")):
+        nested = hit.get(key)
+        if not isinstance(nested, dict):
+            continue
+        nested_lat = _as_float(nested.get("lat"))
+        nested_lon = _as_float(nested.get("lon"))
+        if _valid(nested_lat, nested_lon):
+            return nested_lat, nested_lon, label
+    geom = hit.get("geom")
+    if isinstance(geom, dict) and str(geom.get("type") or "") == "Point":
+        coords = geom.get("coordinates")
+        if isinstance(coords, list) and len(coords) >= 2:
+            geom_lon = _as_float(coords[0])
+            geom_lat = _as_float(coords[1])
+            if _valid(geom_lat, geom_lon):
+                return geom_lat, geom_lon, "geom"
+    return None, None, ""
 
 
 def _coords_from_text(text: str) -> tuple[float | None, float | None, str]:
@@ -223,6 +261,7 @@ def _with_ids(places: list[Place]) -> list[Place]:
                 image_id=place.image_id,
                 doc_id=place.doc_id,
                 kind=place.kind,
+                url=place.url,
             )
         )
     return numbered

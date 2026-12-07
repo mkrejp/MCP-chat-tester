@@ -69,6 +69,22 @@ def extract_image_http_url(text: str) -> str | None:
     return None
 
 
+def image_id_from_rag_url(url: str) -> str | None:
+    """Pull the image id path segment from a RAG ``/images/{doc}/{id}`` URL."""
+    absolute = _ABSOLUTE_IMAGE.search(url or "")
+    if absolute:
+        return absolute.group(2)
+    relative = _RELATIVE_IMAGE.search(url or "")
+    if relative:
+        return relative.group(2)
+    return None
+
+
+def is_rag_image_url(url: str) -> bool:
+    """Return whether ``url`` is an auth-gated RAG image HTTP path."""
+    return image_id_from_rag_url(url) is not None
+
+
 def resolve_image_http_url(
     *,
     mcp_server_url: str,
