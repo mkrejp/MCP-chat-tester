@@ -201,6 +201,8 @@ def test_chat_uses_the_locality_lookup() -> None:
         google_allowed_emails=("reader@example.com",),
         session_secret="test-secret",
         public_base_url="http://127.0.0.1:8000",
+        deepl_api_key="",
+        deepl_api_url="",
     )
     gateway = _Gateway()
     client = TestClient(
