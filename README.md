@@ -24,6 +24,35 @@ The Google client must allow `{PUBLIC_BASE_URL}/auth/callback`. For this machine
 
 Each question plans read-only tool calls (`search_domain_knowledge`, and `search_images` or `list_documents` when the wording asks for them). Write tools such as `ingest_text` are never called. The sidebar lists tools, resources, and prompts from the live server.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  browser[Browser<br/>web/index.html, app.js] -->|Google session cookie| app[mcp_chat FastAPI app]
+  app -->|Bearer MCP_API_TOKEN, Streamable HTTP| rag[RAG server<br/>MCP_SERVER_URL]
+  app -->|WMS layers| geo[GeoServer<br/>trails:* layers]
+  app -->|dynamic text| deepl[DeepL]
+  app -->|missing coordinates| nom[Nominatim]
+  app -->|/api/images proxy| rag
+```
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /health` | none | Railway health check |
+| `GET /auth/login`, `/auth/callback`, `/auth/logout` | none | Google sign-in flow |
+| `GET /`, `GET /api/me` | session | Chat page and signed-in user |
+| `POST /api/chat` | session | Plan read-only MCP tool calls and return fact cards |
+| `GET /api/inspection` | session | Tools, resources and prompts of the live MCP server |
+| `GET /api/map/layers` | session | Map layer definitions (OSM base plus GeoServer WMS) |
+| `POST /api/translate` | session | DeepL batch translation of dynamic strings |
+| `GET /api/images` | session | Image proxy: resolves MCP image ids server-side so the bearer never reaches the browser |
+
+Modules in `src/mcp_chat/`: `interrogate.py` (choose read-only tools, build the reply), `places.py` (hits to cards with text, image and optional GPS), `localities.py` (fill missing coordinates), `present.py` (reading copy without internal document ids), `translate.py`, `image_proxy.py`, `mcp_client.py`, `map_layers.py`, `auth.py`, `config.py`.
+
+Cards without GPS in a hit are placed by `localities.py`: GeoServer supplies the municipality id and name, and the coordinates come from **Nominatim** (OpenStreetMap geocoder) when the GeoServer geometry is integer-degree truncated. This is an extra outbound call besides the MCP server, GeoServer and DeepL.
+
+*Assumption:* route list and module roles taken from `app.py`, `auth.py` and the module docstrings on `main` (2026-12-10).
+
 ## Run
 
 ```text
